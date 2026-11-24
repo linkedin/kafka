@@ -120,7 +120,7 @@ class KafkaApis(val requestChannel: RequestChannel,
   this.logIdent = "[KafkaApi-%d] ".format(brokerId)
   val configHelper = new ConfigHelper(metadataCache, config, configRepository)
   val authHelper = new AuthHelper(authorizer)
-  val requestHelper = new RequestHandlerHelper(requestChannel, quotas, time)
+  val requestHelper = new RequestHandlerHelper(requestChannel, quotas, time, onErrorResponse = recordTopicAdminResponse)
   val aclApis = new AclApis(authHelper, authorizer, requestHelper, "broker", config)
   val produceRequestInstrumentationLogger =
     new ProduceRequestInstrumentationLogger(kafkaConfig = config,
@@ -139,9 +139,30 @@ class KafkaApis(val requestChannel: RequestChannel,
 
   val listOffsetsRequestInstrumentation = new ListOffsetsRequestInstrumentation()
 
+  private val topicAdminResponseMetrics = new TopicAdminResponseMetrics(brokerId, config.requestMetricsTotalTimeBuckets)
+
   def close(): Unit = {
     aclApis.close()
+    topicAdminResponseMetrics.close()
+
     info("Shutdown complete.")
+  }
+
+  private def recordTopicAdminResponse(request: RequestChannel.Request, response: AbstractResponse): Unit = {
+    if (!config.requiresZookeeper)
+      return
+
+    val apiKey = response.apiKey()
+    val record = apiKey match {
+      case ApiKeys.CREATE_TOPICS => !request.body[CreateTopicsRequest].data.validateOnly
+      case ApiKeys.DELETE_TOPICS => true
+      case _ => false
+    }
+
+    if (record) {
+      val elapsedNanos = time.nanoseconds() - request.startTimeNanos
+      topicAdminResponseMetrics.record(apiKey, elapsedNanos, response.errorCounts().asScala)
+    }
   }
 
   private def isForwardingEnabled(request: RequestChannel.Request): Boolean = {
@@ -1986,15 +2007,20 @@ class KafkaApis(val requestChannel: RequestChannel,
           .setThrottleTimeMs(requestThrottleMs)
           .setTopics(results)
         val responseBody = new CreateTopicsResponse(responseData)
+
+        recordTopicAdminResponse(request, responseBody)
+
         trace(s"Sending create topics response $responseData for correlation id " +
           s"${request.header.correlationId} to client ${request.header.clientId}.")
         responseBody
       }
+
       requestHelper.sendResponseMaybeThrottleWithControllerQuota(controllerMutationQuota, request, createResponse)
     }
 
     val createTopicsRequest = request.body[CreateTopicsRequest]
     val results = new CreatableTopicResultCollection(createTopicsRequest.data.topics.size)
+
     if (!zkSupport.controller.isActive) {
       createTopicsRequest.data.topics.forEach { topic =>
         results.add(new CreatableTopicResult().setName(topic.name)
@@ -2123,9 +2149,14 @@ class KafkaApis(val requestChannel: RequestChannel,
           .setThrottleTimeMs(requestThrottleMs)
           .setResponses(results)
         val responseBody = new DeleteTopicsResponse(responseData)
-        trace(s"Sending delete topics response $responseBody for correlation id ${request.header.correlationId} to client ${request.header.clientId}.")
+
+        recordTopicAdminResponse(request, responseBody)
+
+        trace(s"Sending delete topics response $responseBody for correlation id " +
+          s"${request.header.correlationId} to client ${request.header.clientId}.")
         responseBody
       }
+
       requestHelper.sendResponseMaybeThrottleWithControllerQuota(controllerMutationQuota, request, createResponse)
     }
 

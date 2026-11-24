@@ -24,7 +24,7 @@ import kafka.utils._
 import org.apache.kafka.common.Uuid
 import org.apache.kafka.common.message.DeleteTopicsRequestData
 import org.apache.kafka.common.message.DeleteTopicsRequestData.DeleteTopicState
-import org.apache.kafka.common.protocol.Errors
+import org.apache.kafka.common.protocol.{ApiKeys, Errors}
 import org.apache.kafka.common.requests.{DeleteTopicsRequest, DeleteTopicsResponse, MetadataRequest, MetadataResponse}
 import org.junit.jupiter.api.Assertions._
 import org.junit.jupiter.api.Test
@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test
 import scala.jdk.CollectionConverters._
 
 class DeleteTopicsRequestTest extends BaseRequestTest {
+  import TopicAdminResponseMetricsTest._
 
   @Test
   def testValidDeleteTopicRequests(): Unit = {
@@ -92,18 +93,6 @@ class DeleteTopicsRequestTest extends BaseRequestTest {
           .setTimeoutMs(timeout)).build(),
       Map("invalid-topic" -> Errors.UNKNOWN_TOPIC_OR_PARTITION))
 
-    // Partial
-    createTopic("partial-topic-1", 1, 1)
-    validateErrorDeleteTopicRequests(new DeleteTopicsRequest.Builder(
-        new DeleteTopicsRequestData()
-          .setTopicNames(Arrays.asList("partial-topic-1", "partial-invalid-topic"))
-          .setTimeoutMs(timeout)).build(),
-      Map(
-        "partial-topic-1" -> Errors.NONE,
-        "partial-invalid-topic" -> Errors.UNKNOWN_TOPIC_OR_PARTITION
-      )
-    )
-    
     // Topic IDs
     createTopic("topic-id-1", 1, 1)
     val validId = getTopicIds()("topic-id-1")
@@ -164,6 +153,52 @@ class DeleteTopicsRequestTest extends BaseRequestTest {
         validateTopicIsDeleted(names(topic))
       }
     }
+  }
+
+  @Test
+  def testCountsMixedDeleteTopicsResponse(): Unit = {
+    val existing = "partial-topic-1"
+    val missing = "partial-invalid-topic"
+    createTopic(existing, 1, 1)
+
+    val controller = servers.find(_.kafkaController.isActive).get
+    val counters = countersFor(controller.config.brokerId, ApiKeys.DELETE_TOPICS)
+    val successes = outcomeCounter(counters, "success")
+    val failures = outcomeCounter(counters, "failed")
+    val successesBefore = successes.count()
+    val failuresBefore = failures.count()
+
+    val request = new DeleteTopicsRequest.Builder(new DeleteTopicsRequestData()
+      .setTopicNames(Arrays.asList(existing, missing))
+      .setTimeoutMs(30000)).build()
+    val response = sendDeleteTopicsRequest(request, controller.socketServer)
+    val results = response.data().responses().asScala
+
+    assertEquals(2, results.size)
+    assertEquals(Map(existing -> Errors.NONE, missing -> Errors.UNKNOWN_TOPIC_OR_PARTITION),
+      results.map(result => result.name() -> Errors.forCode(result.errorCode())).toMap)
+    assertEquals(successesBefore + 1, successes.count())
+    assertEquals(failuresBefore + 1, failures.count())
+
+    validateTopicIsDeleted(existing)
+  }
+
+  @Test
+  def testCountsInvalidDeleteTopicsResponse(): Unit = {
+    val controller = servers.find(_.kafkaController.isActive).get
+    val counters = countersFor(controller.config.brokerId, ApiKeys.DELETE_TOPICS)
+    val failedDeletes = outcomeCounter(counters, "failed")
+    val before = failedDeletes.count()
+
+    val request = new DeleteTopicsRequest.Builder(new DeleteTopicsRequestData()
+      .setTopics(Arrays.asList(
+        new DeleteTopicState().setName("invalid-topic").setTopicId(Uuid.randomUuid()),
+        new DeleteTopicState().setName("other-topic"))))
+      .build()
+
+    val response = sendDeleteTopicsRequest(request, controller.socketServer)
+    assertEquals(Map(Errors.INVALID_REQUEST -> Int.box(2)), response.errorCounts().asScala.toMap)
+    assertEquals(before + 2, failedDeletes.count())
   }
 
   @Test

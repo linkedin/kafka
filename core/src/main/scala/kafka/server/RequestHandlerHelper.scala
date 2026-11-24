@@ -57,7 +57,8 @@ object RequestHandlerHelper {
 class RequestHandlerHelper(
   requestChannel: RequestChannel,
   quotas: QuotaManagers,
-  time: Time
+  time: Time,
+  onErrorResponse: (RequestChannel.Request, AbstractResponse) => Unit = (_, _) => ()
 ) {
 
   def throttle(
@@ -87,10 +88,13 @@ class RequestHandlerHelper(
   ): Unit = {
     val requestBody = request.body[AbstractRequest]
     val response = requestBody.getErrorResponse(throttleMs, error)
-    if (response == null)
+
+    if (response == null) {
       requestChannel.closeConnection(request, requestBody.errorCounts(error))
-    else
+    } else {
+      onErrorResponse(request, response)
       requestChannel.sendResponse(request, response, None)
+    }
   }
 
   def sendForwardedResponse(request: RequestChannel.Request,

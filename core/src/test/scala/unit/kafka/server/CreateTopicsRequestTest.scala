@@ -81,6 +81,28 @@ class CreateTopicsRequestTest extends AbstractCreateTopicsRequestTest {
   }
 
   @Test
+  def testTopicResponseCountExcludesValidateOnly(): Unit = {
+    val controller = servers.find(_.kafkaController.isActive).get
+    val counters = TopicAdminResponseMetricsTest.countersFor(controller.config.brokerId, ApiKeys.CREATE_TOPICS)
+    val successes = TopicAdminResponseMetricsTest.outcomeCounter(counters, "success")
+
+    def counts = counters.map { case (name, counter) => name -> counter.count() }
+
+    val topicNames = Seq("metric-test-topic-1", "metric-test-topic-2")
+    val expectedResults = Map(Errors.NONE -> Int.box(topicNames.size))
+    val beforeValidation = counts
+    val successesBefore = successes.count()
+
+    val validation = sendCreateTopicRequest(topicsReq(topicNames.map(topicReq(_)), validateOnly = true), controller.socketServer)
+    assertEquals(expectedResults, validation.errorCounts().asScala.toMap)
+    assertEquals(beforeValidation, counts, "Validation must leave all create counters unchanged")
+
+    val creation = sendCreateTopicRequest(topicsReq(topicNames.map(topicReq(_))), controller.socketServer)
+    assertEquals(expectedResults, creation.errorCounts().asScala.toMap)
+    assertEquals(successesBefore + topicNames.size, successes.count())
+  }
+
+  @Test
   def testErrorCreateTopicsRequests(): Unit = {
     val existingTopic = "existing-topic"
     createTopic(existingTopic, 1, 1)

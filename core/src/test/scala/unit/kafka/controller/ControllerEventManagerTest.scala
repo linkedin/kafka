@@ -136,6 +136,60 @@ class ControllerEventManagerTest {
   }
 
   @Test
+  def testTopicEventTiming(): Unit = {
+    val time = new MockTime()
+    val processor = new ControllerEventProcessor {
+      override def process(event: ControllerEvent): Unit = event match {
+        case TopicChange => time.sleep(10)
+        case _ => time.sleep(20)
+      }
+
+      override def preempt(event: ControllerEvent): Unit = {}
+    }
+
+    controllerEventManager = new ControllerEventManager(0, processor, time, Map.empty)
+
+    def histogram(name: String, event: String): Histogram = {
+      val key = controllerEventManager.metricName(name, Map("event" -> event))
+
+      KafkaYammerMetrics.defaultRegistry.allMetrics.get(key) match {
+        case histogram: Histogram => histogram
+        case _ => fail(s"Missing histogram $key")
+      }
+    }
+
+    val topicChangeWait = histogram("EventQueueTimeMs", "TopicChange")
+    val topicChangeProcessing = histogram("EventProcessingTimeMs", "TopicChange")
+    val deletionReplyWait = histogram("EventQueueTimeMs", "TopicDeletionStopReplicaResponseReceived")
+    val deletionReplyProcessing = histogram("EventProcessingTimeMs", "TopicDeletionStopReplicaResponseReceived")
+
+    controllerEventManager.put(TopicChange)
+    time.sleep(10)
+
+    // The ZooKeeper watch adds to the reply's wait without adding a reply sample.
+    controllerEventManager.put(TopicDeletion)
+    controllerEventManager.put(TopicDeletionStopReplicaResponseReceived(1, Errors.NONE, Map.empty))
+    time.sleep(30)
+
+    controllerEventManager.start()
+
+    TestUtils.waitUntilTrue(() => deletionReplyProcessing.count() > 0,
+      "Expected a processing time sample for the deletion reply")
+    controllerEventManager.close()
+    controllerEventManager = null
+
+    assertEquals(1L, topicChangeWait.count())
+    assertEquals(1L, topicChangeProcessing.count())
+    assertEquals(40.0, topicChangeWait.max(), 0.01)
+    assertEquals(10.0, topicChangeProcessing.max(), 0.01)
+
+    assertEquals(1L, deletionReplyWait.count())
+    assertEquals(1L, deletionReplyProcessing.count())
+    assertEquals(60.0, deletionReplyWait.max(), 0.01)
+    assertEquals(20.0, deletionReplyProcessing.max(), 0.01)
+  }
+
+  @Test
   def testEventQueueTimeResetOnTimeout(): Unit = {
     val metricName = "kafka.controller:type=ControllerEventManager,name=EventQueueTimeMs"
     val controllerStats = new ControllerStats

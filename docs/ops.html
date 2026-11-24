@@ -1443,6 +1443,18 @@ $ bin/kafka-acls.sh \
             queue before being processed</td>
       </tr>
       <tr>
+        <td>Topic event queue time</td>
+        <td>kafka.controller:type=ControllerEventManager,name=EventQueueTimeMs,event={TopicChange|TopicDeletionStopReplicaResponseReceived}</td>
+        <td>Time in milliseconds from enqueue to dequeue. Records one sample per topic discovery event
+            or StopReplica reply for topic deletion. The ZooKeeper watch event that starts deletion
+            still counts in the aggregate queue histogram.</td>
+      </tr>
+      <tr>
+        <td>Topic event processing time</td>
+        <td>kafka.controller:type=ControllerEventManager,name=EventProcessingTimeMs,event={TopicChange|TopicDeletionStopReplicaResponseReceived}</td>
+        <td>Time in milliseconds spent handling each of these events on the controller thread.</td>
+      </tr>
+      <tr>
         <td>Request rate</td>
         <td>kafka.network:type=RequestMetrics,name=RequestsPerSec,request={Produce|FetchConsumer|FetchFollower},version=([0-9]+)</td>
         <td></td>

@@ -30,6 +30,7 @@ import org.apache.kafka.common.{Node, TopicIdPartition, TopicPartition, Uuid}
 
 import java.util
 import java.util.Map
+import scala.collection.JavaConverters._
 import scala.collection.mutable
 
 case class RequestControllerState(controllerId: Int, controllerEpoch: Int)
@@ -53,8 +54,8 @@ class ControllerRequestMerger(config: KafkaConfig) extends Logging {
   // Thus the controllerState, once set, should not change for the lifetime of this object.
   var controllerState : RequestControllerState = null
 
-  // Here we store one callback for the LeaderAndIsr response and one for the StopReplica response,
-  // given all the requests of a particular type sent to the same broker always have the same callback.
+  // The merger keeps one callback per reply type for this broker.
+  // The send thread snapshots these callbacks when it polls a request.
   var leaderAndIsrCallback: AbstractResponse => Unit = null
   var stopReplicaCallback: AbstractResponse => Unit = null
   val aggregateTopicIds: util.Map[String, Uuid] = new util.HashMap[String, Uuid]()
@@ -227,12 +228,14 @@ class ControllerRequestMerger(config: KafkaConfig) extends Logging {
       }
     }}
 
-    // Here a later request's callback may be overwriting a previous request's callback.
-    // To preserve correctness, we require that the later callback and the earlier callback
-    // must have the same sideeffects when they are provided with the same StopReplica response.
-    stopReplicaCallback = callback
+    // Stop-only requests in versions before 4 have no callback. Keep the
+    // current callback for deletes still queued for this broker.
+    if (callback != null)
+      stopReplicaCallback = callback
+
     true
   }
+
   private def clearStopReplicaPartitionState(topicIdPartition: TopicIdPartition): Unit = {
     stopReplicaPartitionStates.remove(topicIdPartition)
   }
@@ -325,22 +328,39 @@ class ControllerRequestMerger(config: KafkaConfig) extends Logging {
     aggregateTopicIds.clear()
   }
 
-  def triggerCallback(response: AbstractResponse): Unit = {
-    // Currently, there is no callback for the UpdateMetadataResponse
-    val LiDecomposedControlResponse(leaderAndIsrResponse, _, stopReplicaResponse) = {
-      LiDecomposedControlResponseUtils.decomposeResponse(response.asInstanceOf[LiCombinedControlResponse])
-    }
-    if (leaderAndIsrCallback != null
-      && (!leaderAndIsrResponse.data.partitionErrors.isEmpty ||
-      !leaderAndIsrResponse.data().topics().isEmpty ||
-      leaderAndIsrResponse.error() != Errors.NONE)) {
-      // fire callback only if leaderAndIsrResponse is non-empty or contains errors
-      leaderAndIsrCallback(leaderAndIsrResponse)
-    }
-    if (stopReplicaCallback != null
-      && (!stopReplicaResponse.partitionErrors().isEmpty || stopReplicaResponse.error() != Errors.NONE)) {
-      // fire callback only if stopReplicaResponse is non-empty or contains errors
-      stopReplicaCallback(stopReplicaResponse)
+  def callbackFor(request: LiCombinedControlRequest.Builder): AbstractResponse => Unit = {
+    // A delete can still be queued when a stop for the same replica is sent.
+    // Save the set of deletes in this request before the send thread polls again.
+    val sentDeletes = request.stopReplicaPartitionStates().asScala.iterator
+      .filter(_.deletePartitions())
+      .map(state => new TopicPartition(state.topicName(), state.partitionIndex()))
+      .toSet
+    val onLeaderAndIsr = leaderAndIsrCallback
+    val onStopReplica = stopReplicaCallback
+
+    response => {
+      val LiDecomposedControlResponse(leaderAndIsrResponse, _, stopReplicaResponse) =
+        LiDecomposedControlResponseUtils.decomposeResponse(response.asInstanceOf[LiCombinedControlResponse])
+
+      if (onLeaderAndIsr != null && (!leaderAndIsrResponse.data().partitionErrors().isEmpty ||
+        !leaderAndIsrResponse.data().topics().isEmpty || leaderAndIsrResponse.error() != Errors.NONE)) {
+        onLeaderAndIsr(leaderAndIsrResponse)
+      }
+
+      if (onStopReplica != null && sentDeletes.nonEmpty) {
+        // Combined replies before version 1 omit the delete flag. Error
+        // replies can also leave it unset. Pass only results for deletes
+        // in the sent request and set their flag for the callback.
+        val results = stopReplicaResponse.partitionErrors().asScala.iterator
+          .filter(result => sentDeletes.contains(new TopicPartition(result.topicName(), result.partitionIndex())))
+          .map(_.setDeletePartition(true))
+          .toBuffer
+
+        if (results.nonEmpty || stopReplicaResponse.error() != Errors.NONE) {
+          stopReplicaResponse.data().setPartitionErrors(results.asJava)
+          onStopReplica(stopReplicaResponse)
+        }
+      }
     }
   }
 }

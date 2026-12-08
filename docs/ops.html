@@ -1443,6 +1443,18 @@ $ bin/kafka-acls.sh \
             queue before being processed</td>
       </tr>
       <tr>
+        <td>Topic event queue time</td>
+        <td>kafka.controller:type=ControllerEventManager,name=EventQueueTimeMs,event={TopicChange|TopicDeletionStopReplicaResponseReceived}</td>
+        <td>Time in milliseconds from enqueue to dequeue. Records one sample per topic discovery event
+            or StopReplica reply for topic deletion. The ZooKeeper watch event that starts deletion
+            still counts in the aggregate queue histogram.</td>
+      </tr>
+      <tr>
+        <td>Topic event processing time</td>
+        <td>kafka.controller:type=ControllerEventManager,name=EventProcessingTimeMs,event={TopicChange|TopicDeletionStopReplicaResponseReceived}</td>
+        <td>Time in milliseconds spent handling each of these events on the controller thread.</td>
+      </tr>
+      <tr>
         <td>Request rate</td>
         <td>kafka.network:type=RequestMetrics,name=RequestsPerSec,request={Produce|FetchConsumer|FetchFollower},version=([0-9]+)</td>
         <td></td>
@@ -1452,6 +1464,25 @@ $ bin/kafka-acls.sh \
         <td>kafka.network:type=RequestMetrics,name=ErrorsPerSec,request=([-.\w]+),error=([-.\w]+)</td>
         <td>Number of errors in responses counted per-request-type, per-error-code. If a response contains
             multiple errors, all are counted. error=NONE indicates successful responses.</td>
+      </tr>
+      <tr>
+        <td>Topic admin responses</td>
+        <td>kafka.server:type=TopicAdminResponseMetrics,name=TopicResponses,broker-id=([0-9]+),request={CreateTopics|DeleteTopics},outcome={success|timed-out|failed}</td>
+        <td>Counts each topic result in CreateTopics and DeleteTopics replies built on a ZooKeeper broker.
+            CreateTopics requests with <code>validateOnly</code> set are skipped.
+            <code>NONE</code> counts as <code>success</code>, <code>REQUEST_TIMED_OUT</code> counts as
+            <code>timed-out</code>, and all other errors count as <code>failed</code>. Each retry adds
+            its own results. The topic operation can still finish after a timeout.</td>
+      </tr>
+      <tr>
+        <td>Successful topic admin response latency buckets</td>
+        <td>kafka.server:type=TopicAdminResponseMetrics,name=SuccessfulTopicResponseTime_Bin*,broker-id=([0-9]+),request={CreateTopics|DeleteTopics}</td>
+        <td>Counts successful topic results by time from request receipt to response creation on the
+            broker. Each topic in a response uses the same elapsed time. Bucket edges come from
+            <code>request.metrics.total.time.buckets</code> and are in milliseconds. A result at an
+            edge goes into the bucket that starts there. The first bucket also counts times below
+            the first edge. For any later edge, sum the buckets that end at or below that edge to
+            count successes faster than that cutoff.</td>
       </tr>
       <tr>
         <td>Request size in bytes</td>

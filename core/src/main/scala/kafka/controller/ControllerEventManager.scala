@@ -33,6 +33,8 @@ object ControllerEventManager {
   val ControllerEventThreadName = "controller-event-thread"
   val EventQueueTimeMetricName = "EventQueueTimeMs"
   val EventQueueSizeMetricName = "EventQueueSize"
+
+  private val EventProcessingTimeMetricName = "EventProcessingTimeMs"
 }
 
 trait ControllerEventProcessor {
@@ -82,7 +84,22 @@ class ControllerEventManager(controllerId: Int,
 
   private val eventQueueTimeHist = newHistogram(EventQueueTimeMetricName)
 
+  private val topicChangeTiming = new TopicEventTiming("TopicChange")
+  private val deletionReplyTiming = new TopicEventTiming("TopicDeletionStopReplicaResponseReceived")
+
   newGauge(EventQueueSizeMetricName, () => queue.size)
+
+  private class TopicEventTiming(eventName: String) {
+    private val tags = Map("event" -> eventName)
+
+    val queueTime = newHistogram(EventQueueTimeMetricName, tags = tags)
+    val processingTime = newHistogram(EventProcessingTimeMetricName, tags = tags)
+
+    def remove(): Unit = {
+      removeMetric(EventQueueTimeMetricName, tags)
+      removeMetric(EventProcessingTimeMetricName, tags)
+    }
+  }
 
   def state: ControllerState = _state
 
@@ -96,6 +113,9 @@ class ControllerEventManager(controllerId: Int,
     } finally {
       removeMetric(EventQueueTimeMetricName)
       removeMetric(EventQueueSizeMetricName)
+
+      topicChangeTiming.remove()
+      deletionReplyTiming.remove()
     }
   }
 
@@ -124,7 +144,20 @@ class ControllerEventManager(controllerId: Int,
         case controllerEvent =>
           _state = controllerEvent.state
 
-          eventQueueTimeHist.update(time.milliseconds() - dequeued.enqueueTimeMs)
+          val queueTimeMs = time.milliseconds() - dequeued.enqueueTimeMs
+          eventQueueTimeHist.update(queueTimeMs)
+
+          // TopicDeletion is also the state for the ZooKeeper watch that starts
+          // deletion. Match the reply event itself to measure the work that
+          // StopReplica replies add to the controller thread.
+          val timing = controllerEvent match {
+            case TopicChange => Some(topicChangeTiming)
+            case _: TopicDeletionStopReplicaResponseReceived => Some(deletionReplyTiming)
+            case _ => None
+          }
+
+          timing.foreach(_.queueTime.update(queueTimeMs))
+          val processingStartNanos = if (timing.isDefined) time.nanoseconds() else 0L
 
           try {
             def process(): Unit = dequeued.process(processor)
@@ -135,9 +168,14 @@ class ControllerEventManager(controllerId: Int,
             }
           } catch {
             case e: Throwable => error(s"Uncaught error processing event $controllerEvent", e)
-          }
+          } finally {
+            timing.foreach { metric =>
+              val processingTimeMs = TimeUnit.NANOSECONDS.toMillis(time.nanoseconds() - processingStartNanos)
+              metric.processingTime.update(processingTimeMs)
+            }
 
-          _state = ControllerState.Idle
+            _state = ControllerState.Idle
+          }
       }
     }
   }
